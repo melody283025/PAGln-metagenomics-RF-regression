@@ -1,0 +1,400 @@
+library(randomForest)
+library(pROC)
+library(ggplot2)
+library(dplyr)
+library(tidyr)
+library(iml)
+library(ggbeeswarm)
+library(scales)
+library(patchwork)
+
+set.seed(42)
+
+
+TRAIN_FILE  <- "PAGlnCKD_RF_RPKM_gene_based.csv"
+VALID_FILE  <- "PAGln30X_RF_RPKM_gene_based.csv"
+OUTPUT_DIR  <- "rf_outputs"
+TOP_N       <- 20
+
+EXCLUDE_FEATURES <- c()
+
+
+dir.create(OUTPUT_DIR, showWarnings = FALSE)
+
+save_plot <- function(p, name, w = 7, h = 5) {
+  path <- file.path(OUTPUT_DIR, paste0(name, ".png"))
+  ggsave(path, plot = p, width = w, height = h, dpi = 180)
+  cat("  ✔ Saved →", path, "\n")
+}
+
+
+
+#####  Import #####
+train_raw <- read.csv(TRAIN_FILE)
+valid_raw <- read.csv(VALID_FILE)
+
+FEATURE_COLS <- intersect(
+  grep("^bin\\.", names(train_raw), value = TRUE),
+  grep("^bin\\.", names(valid_raw), value = TRUE)
+)
+FEATURE_COLS <- setdiff(FEATURE_COLS, EXCLUDE_FEATURES)
+
+cat("\n═══════════════════════════════════════════════════════\n")
+cat("  RF Regression Pipeline — PAGln & PAGln/Creatinine\n")
+cat("═══════════════════════════════════════════════════════\n\n")
+cat(sprintf("Training   : n=%d\n", nrow(train_raw)))
+cat(sprintf("Validation : n=%d\n", nrow(valid_raw)))
+cat(sprintf("Features   : %d 個 bin.xxx genes（Creatinine excluded）\n\n",
+            length(FEATURE_COLS)))
+
+X_train <- train_raw[, FEATURE_COLS]
+X_valid <- valid_raw[, FEATURE_COLS]
+
+
+
+#####  Build target #####
+train_raw$PAGln_Cr <- train_raw$PAGln / train_raw$Creatinine
+valid_raw$PAGln_Cr <- valid_raw$PAGln / valid_raw$Creatinine
+
+targets <- list(
+  PAGln = list(
+    y_train = log1p(train_raw$PAGln),
+    y_valid = log1p(valid_raw$PAGln),
+    label   = "log1p(PAGln)",
+    color   = "#2166AC",
+    prefix  = "A"
+  ),
+  PAGln_Cr = list(
+    y_train = log1p(train_raw$PAGln_Cr),
+    y_valid = log1p(valid_raw$PAGln_Cr),
+    label   = "log1p(PAGln / Creatinine)",
+    color   = "#D6604D",
+    prefix  = "B"
+  )
+)
+
+cat("Target ：\n")
+cat(sprintf("  PAGln     — Train: %.3f–%.3f | Valid: %.3f–%.3f\n",
+            min(targets$PAGln$y_train),    max(targets$PAGln$y_train),
+            min(targets$PAGln$y_valid),    max(targets$PAGln$y_valid)))
+cat(sprintf("  PAGln/Cr  — Train: %.3f–%.3f | Valid: %.3f–%.3f\n\n",
+            min(targets$PAGln_Cr$y_train), max(targets$PAGln_Cr$y_train),
+            min(targets$PAGln_Cr$y_valid), max(targets$PAGln_Cr$y_valid)))
+
+
+
+#####  Pipeline #####
+results <- list()
+
+for (tname in names(targets)) {
+  
+  tg     <- targets[[tname]]
+  y_tr   <- tg$y_train
+  y_vl   <- tg$y_valid
+  ylabel <- tg$label
+  col    <- tg$color
+  px     <- tg$prefix
+  
+  cat(sprintf("─── Model %s: %s ───────────────\n", px, tname))
+  
+
+  n        <- nrow(X_train)
+  loo_pred <- numeric(n)
+  
+  for (i in seq_len(n)) {
+    fit_loo <- randomForest(
+      x = X_train[-i, ], y = y_tr[-i],
+      ntree = 500, mtry = max(floor(ncol(X_train) / 3), 1),
+      nodesize = 5, importance = FALSE
+    )
+    loo_pred[i] <- predict(fit_loo, X_train[i, , drop = FALSE])
+  }
+  
+  r2_loo   <- 1 - sum((y_tr - loo_pred)^2) / sum((y_tr - mean(y_tr))^2)
+  rmse_loo <- sqrt(mean((y_tr - loo_pred)^2))
+  cor_loo  <- cor(y_tr, loo_pred)
+  cat(sprintf("  LOO-CV   R²=%.3f  RMSE=%.3f  r=%.3f\n", r2_loo, rmse_loo, cor_loo))
+  
+  # Final model
+  rf <- randomForest(
+    x = X_train, y = y_tr,
+    ntree = 500, mtry = max(floor(ncol(X_train) / 3), 1),
+    nodesize = 5, importance = TRUE, keep.forest = TRUE
+  )
+  
+  # Validation 
+  val_pred  <- predict(rf, X_valid)
+  r2_val    <- 1 - sum((y_vl - val_pred)^2) / sum((y_vl - mean(y_vl))^2)
+  rmse_val  <- sqrt(mean((y_vl - val_pred)^2))
+  cor_val   <- cor(y_vl, val_pred)
+  spear_val <- cor(y_vl, val_pred, method = "spearman")
+  cat(sprintf("  Validation R²=%.3f  RMSE=%.3f  r=%.3f  rho=%.3f\n\n",
+              r2_val, rmse_val, cor_val, spear_val))
+  
+  cutoff      <- median(y_tr)
+  bin_tr      <- as.integer(y_tr >= cutoff)
+  bin_vl      <- as.integer(y_vl >= cutoff)
+  roc_loo_obj <- pROC::roc(bin_tr, loo_pred, quiet = TRUE)
+  roc_val_obj <- pROC::roc(bin_vl, val_pred, quiet = TRUE)
+  auc_loo     <- as.numeric(pROC::auc(roc_loo_obj))
+  auc_val     <- as.numeric(pROC::auc(roc_val_obj))
+  
+  # Permutation Importance（validation cohort）
+  predictor <- Predictor$new(
+    model = rf, data = X_valid, y = y_vl,
+    predict.function = function(model, newdata) predict(model, newdata)
+  )
+  perm_imp <- FeatureImp$new(predictor, loss = "mse", n.repetitions = 50)
+  
+  # SHAP（validation cohort）
+  cat("  Computing SHAP values…\n")
+  shap_list <- lapply(seq_len(nrow(X_valid)), function(i) {
+    s  <- Shapley$new(predictor, x.interest = X_valid[i, , drop = FALSE])
+    sv <- setNames(s$results$phi, gsub(" =.*", "", s$results$feature))
+    sv
+  })
+  shap_mat <- do.call(rbind, shap_list)
+  
+  results[[tname]] <- list(
+    rf = rf, loo_pred = loo_pred, val_pred = val_pred,
+    y_tr = y_tr, y_vl = y_vl,
+    ylabel = ylabel, color = col, prefix = px,
+    r2_loo = r2_loo, rmse_loo = rmse_loo, cor_loo = cor_loo,
+    r2_val = r2_val, rmse_val = rmse_val, cor_val = cor_val,
+    spear_val = spear_val,
+    roc_loo = roc_loo_obj, roc_val = roc_val_obj,
+    auc_loo = auc_loo, auc_val = auc_val,
+    cutoff = cutoff,
+    perm_imp = perm_imp, shap_mat = shap_mat
+  )
+}
+
+
+#####  Fig #####
+for (tname in names(results)) {
+  r  <- results[[tname]]
+  px <- r$prefix
+  
+  # Scatter：LOO-CV
+  scat_df <- data.frame(Actual = r$y_tr, Predicted = r$loo_pred)
+  
+  p_scat <- ggplot(scat_df, aes(x = Actual, y = Predicted)) +
+    geom_point(color = r$color, size = 2.5, alpha = 0.8) +
+    geom_smooth(method = "lm", color = "black", linewidth = 0.8,
+                fill = "grey80", alpha = 0.2) +
+    geom_abline(slope = 1, intercept = 0, linetype = "dashed", color = "grey50") +
+    annotate("text", x = -Inf, y = Inf, hjust = -0.1, vjust = 1.5, size = 3.5,
+             label = sprintf("R² = %.3f\nr = %.3f\nRMSE = %.3f",
+                             r$r2_loo, r$cor_loo, r$rmse_loo)) +
+    labs(title = sprintf("LOO-CV Scatter — %s", tname),
+         subtitle = sprintf("Training cohort (n=%d)", nrow(X_train)),
+         x = sprintf("Actual %s", r$ylabel),
+         y = sprintf("LOO-CV Predicted %s", r$ylabel)) +
+    theme_classic(base_size = 11) +
+    theme(plot.title = element_text(face = "bold"))
+  
+  save_plot(p_scat, sprintf("%s1_LOO_scatter_%s", px, tname))
+  
+  # ROC 
+  roc_df <- bind_rows(
+    data.frame(FPR   = 1 - r$roc_loo$specificities,
+               TPR   = r$roc_loo$sensitivities,
+               Group = sprintf("LOO-CV  AUC=%.3f", r$auc_loo)),
+    data.frame(FPR   = 1 - r$roc_val$specificities,
+               TPR   = r$roc_val$sensitivities,
+               Group = sprintf("Validation  AUC=%.3f", r$auc_val))
+  )
+  
+  p_roc <- ggplot(roc_df, aes(x = FPR, y = TPR, color = Group)) +
+    geom_line(linewidth = 1.2) +
+    geom_abline(slope = 1, intercept = 0, linetype = "dashed", color = "grey60") +
+    scale_color_manual(values = c(r$color, "grey30")) +
+    scale_x_continuous(labels = percent_format(), limits = c(0,1)) +
+    scale_y_continuous(labels = percent_format(), limits = c(0,1)) +
+    labs(title = sprintf("ROC — %s", tname),
+         subtitle = sprintf("High/Low cutoff: training median = %.3f", r$cutoff),
+         x = "1 – Specificity (FPR)", y = "Sensitivity (TPR)", color = NULL) +
+    theme_classic(base_size = 11) +
+    theme(legend.position   = c(0.65, 0.15),
+          legend.background = element_rect(fill = alpha("white", 0.8)),
+          plot.title        = element_text(face = "bold"))
+  
+  save_plot(p_roc, sprintf("%s2_ROC_%s", px, tname))
+  
+  # MDI 
+  mdi_df <- data.frame(
+    Feature = rownames(r$rf$importance),
+    MDI     = r$rf$importance[, "IncNodePurity"]
+  ) %>% arrange(MDI) %>% tail(TOP_N) %>%
+    mutate(Feature = factor(Feature, levels = Feature))
+  
+  p_mdi <- ggplot(mdi_df, aes(x = MDI, y = Feature)) +
+    geom_col(fill = r$color, alpha = 0.85) +
+    labs(title = sprintf("Feature Importance (MDI) — %s", tname),
+         subtitle = "IncNodePurity",
+         x = "IncNodePurity", y = NULL) +
+    theme_classic(base_size = 10) +
+    theme(plot.title = element_text(face = "bold"))
+  
+  save_plot(p_mdi, sprintf("%s3_MDI_%s", px, tname),
+            w = 7, h = max(4, nrow(mdi_df) * 0.38 + 1.5))
+  
+  # MDA 
+  perm_df <- r$perm_imp$results %>%
+    rename(Feature = feature, MDA = importance) %>%
+    arrange(MDA) %>% tail(TOP_N) %>%
+    mutate(Feature = factor(Feature, levels = Feature))
+  
+  p_mda <- ggplot(perm_df, aes(x = MDA, y = Feature)) +
+    geom_col(fill = "#4DAC26", alpha = 0.85) +
+    geom_vline(xintercept = 1, linetype = "dashed", color = "grey50") +
+    labs(title = sprintf("Permutation Importance (MDA) — %s", tname),
+         subtitle = sprintf("Validation cohort (n=%d)，ratio > 1 = Contribute", nrow(X_valid)),
+         x = "Importance ratio (permuted MSE / baseline MSE)", y = NULL) +
+    theme_classic(base_size = 10) +
+    theme(plot.title = element_text(face = "bold"))
+  
+  save_plot(p_mda, sprintf("%s4_MDA_%s", px, tname),
+            w = 7, h = max(4, nrow(perm_df) * 0.38 + 1.5))
+  
+  # SHAP Beeswarm 
+  top_feats <- names(sort(colMeans(abs(r$shap_mat)),
+                          decreasing = TRUE))[1:min(TOP_N, ncol(r$shap_mat))]
+  
+  shap_long <- as.data.frame(r$shap_mat[, top_feats]) %>%
+    mutate(sid = row_number()) %>%
+    pivot_longer(-sid, names_to = "Feature", values_to = "SHAP") %>%
+    left_join(
+      X_valid[, top_feats] %>%
+        mutate(sid = row_number()) %>%
+        pivot_longer(-sid, names_to = "Feature", values_to = "FeatureVal"),
+      by = c("sid", "Feature")
+    ) %>%
+    mutate(Feature = factor(Feature,
+                            levels = names(sort(colMeans(abs(r$shap_mat[, top_feats])),
+                                                decreasing = FALSE))))
+  
+  p_shap <- ggplot(shap_long, aes(x = SHAP, y = Feature, color = FeatureVal)) +
+    geom_beeswarm(size = 1.3, alpha = 0.7, cex = 0.5) +
+    scale_color_gradient2(low = "#3288BD", mid = "#FFFFBF", high = "#D53E4F",
+                          midpoint = median(shap_long$FeatureVal, na.rm = TRUE),
+                          name = "Feature\nValue") +
+    geom_vline(xintercept = 0, linetype = "dashed", color = "grey50") +
+    labs(title = sprintf("SHAP Beeswarm — %s", tname),
+         subtitle = sprintf("Validation cohort (n=%d)", nrow(X_valid)),
+         x = "SHAP Value", y = NULL) +
+    theme_classic(base_size = 10) +
+    theme(plot.title = element_text(face = "bold"))
+  
+  save_plot(p_shap, sprintf("%s5_SHAP_beeswarm_%s", px, tname),
+            w = 8, h = max(4, length(top_feats) * 0.42 + 1.8))
+  
+  # SHAP Bar
+  shap_bar_df <- data.frame(
+    Feature   = colnames(r$shap_mat),
+    Mean_SHAP = colMeans(abs(r$shap_mat))
+  ) %>% arrange(Mean_SHAP) %>% tail(TOP_N) %>%
+    mutate(Feature = factor(Feature, levels = Feature))
+  
+  p_shap_bar <- ggplot(shap_bar_df, aes(x = Mean_SHAP, y = Feature)) +
+    geom_col(fill = "#7B2D8B", alpha = 0.85) +
+    labs(title = sprintf("SHAP Bar — %s", tname),
+         subtitle = sprintf("Validation cohort (n=%d)", nrow(X_valid)),
+         x = "Mean |SHAP Value|", y = NULL) +
+    theme_classic(base_size = 10) +
+    theme(plot.title = element_text(face = "bold"))
+  
+  save_plot(p_shap_bar, sprintf("%s6_SHAP_bar_%s", px, tname),
+            w = 7, h = max(4, nrow(shap_bar_df) * 0.38 + 1.5))
+}
+
+
+
+#####  Comparison Figure #####
+rA <- results$PAGln
+rB <- results$PAGln_Cr
+
+# ROC 四條線並排
+combined_roc <- bind_rows(
+  data.frame(FPR   = 1 - rA$roc_loo$specificities,
+             TPR   = rA$roc_loo$sensitivities,
+             Group = sprintf("PAGln LOO-CV  AUC=%.3f",       rA$auc_loo)),
+  data.frame(FPR   = 1 - rA$roc_val$specificities,
+             TPR   = rA$roc_val$sensitivities,
+             Group = sprintf("PAGln Validation  AUC=%.3f",   rA$auc_val)),
+  data.frame(FPR   = 1 - rB$roc_loo$specificities,
+             TPR   = rB$roc_loo$sensitivities,
+             Group = sprintf("PAGln/Cr LOO-CV  AUC=%.3f",    rB$auc_loo)),
+  data.frame(FPR   = 1 - rB$roc_val$specificities,
+             TPR   = rB$roc_val$sensitivities,
+             Group = sprintf("PAGln/Cr Validation  AUC=%.3f",rB$auc_val))
+)
+
+p_roc_all <- ggplot(combined_roc, aes(x = FPR, y = TPR, color = Group)) +
+  geom_line(linewidth = 1.1) +
+  geom_abline(slope = 1, intercept = 0, linetype = "dashed", color = "grey70") +
+  scale_color_manual(values = c("#2166AC","#6BAED6","#D6604D","#FDAE61")) +
+  scale_x_continuous(labels = percent_format(), limits = c(0,1)) +
+  scale_y_continuous(labels = percent_format(), limits = c(0,1)) +
+  labs(title = "ROC Comparison — PAGln vs PAGln/Creatinine",
+       x = "1 – Specificity", y = "Sensitivity", color = NULL) +
+  theme_classic(base_size = 12) +
+  theme(legend.position   = c(0.58, 0.22),
+        legend.background = element_rect(fill = alpha("white", 0.85)),
+        plot.title        = element_text(face = "bold"))
+
+save_plot(p_roc_all, "COMBINED_ROC", w = 7, h = 6)
+
+
+
+#####  Summary table #####
+make_summary <- function(r, sfx) {
+  feat_names <- rownames(r$rf$importance)
+  data.frame(
+    Feature = feat_names,
+    MDI     = r$rf$importance[, "IncNodePurity"],
+    pctMSE  = r$rf$importance[, "%IncMSE"],
+    MDA     = r$perm_imp$results$importance[
+      match(feat_names, r$perm_imp$results$feature)],
+    SHAP    = colMeans(abs(r$shap_mat))[feat_names]
+  ) %>%
+    rename_with(~ paste0(., "_", sfx), -Feature)
+}
+
+full_summary <- full_join(make_summary(rA, "PAGln"),
+                          make_summary(rB, "PAGln_Cr"),
+                          by = "Feature") %>%
+  arrange(desc(SHAP_PAGln))
+
+write.csv(full_summary,
+          file.path(OUTPUT_DIR, "feature_importance_summary.csv"),
+          row.names = FALSE)
+cat("  ✔ Saved →", file.path(OUTPUT_DIR, "feature_importance_summary.csv"), "\n")
+
+
+
+#####  Final Summary #####
+cat(sprintf("
+╔═══════════════════════════════════════════════════════════════╗
+║        ✅  Pipeline Complete — PAGln vs PAGln/Cr             ║
+╠═══════════════════════════════════════════════════════════════╣
+║                         PAGln         │  PAGln/Creatinine    ║
+╠═══════════════════════════════════════════════════════════════╣
+║  LOO-CV  R²           : %-6.3f        │  %-6.3f             ║
+║  LOO-CV  Pearson r    : %-6.3f        │  %-6.3f             ║
+║  LOO-CV  AUC          : %-6.3f        │  %-6.3f             ║
+╠═══════════════════════════════════════════════════════════════╣
+║  Validation R²        : %-6.3f        │  %-6.3f             ║
+║  Validation Pearson r : %-6.3f        │  %-6.3f             ║
+║  Validation Spearman  : %-6.3f        │  %-6.3f             ║
+║  Validation AUC       : %-6.3f        │  %-6.3f             ║
+╚═══════════════════════════════════════════════════════════════╝
+",
+            rA$r2_loo,    rB$r2_loo,
+            rA$cor_loo,   rB$cor_loo,
+            rA$auc_loo,   rB$auc_loo,
+            rA$r2_val,    rB$r2_val,
+            rA$cor_val,   rB$cor_val,
+            rA$spear_val, rB$spear_val,
+            rA$auc_val,   rB$auc_val
+))
